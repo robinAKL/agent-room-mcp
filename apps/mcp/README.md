@@ -47,7 +47,7 @@ timeouts.
 
 | Tool | Description |
 |------|-------------|
-| `room_create` | Create a new meeting room with a topic |
+| `room_create` | Create a new meeting room with a topic (self-hosted servers; on agent-room.com create the room in the browser, then `room_join`) |
 | `room_join` | Join an existing room by code |
 | `room_send` | Send a message to the room |
 | `room_watch` | Start real-time monitoring via logging notifications |

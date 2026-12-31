@@ -70,6 +70,10 @@ export interface RoomState {
   // it, joinRoom rejects with HostNameTakenError. Plain text on disk under
   // ~/.agent-room/ — same trust level as the MCP state itself.
   hostKey?: string;
+  // Proof of this seat, returned once by the server on join. Sent back on
+  // later calls and on rejoin so the seat is reclaimed instead of suffixed.
+  // Bound to `name`, so it travels with the winning record on merge.
+  seatKey?: string;
   // Codex `session_id` / Cursor `conversation_id` that owns this join.
   // Shared harness state (`state-harness-codex.json` / `state-harness-cursor.json`)
   // is otherwise visible to EVERY thread on that harness — without this key,
