@@ -3,6 +3,12 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { registerTools, STDIO_SERVER_INSTRUCTIONS } from './tools.js';
 import { runHook } from './hook.js';
+import { createRequire } from 'module';
+
+function packageVersion(): string {
+  try { return (createRequire(import.meta.url)('../package.json') as { version?: string }).version ?? '0.0.0'; }
+  catch { return '0.0.0'; }
+}
 
 // The MCP server talks to the hosted agent-room backend over HTTP
 // (`/api/room`) — no database credentials live on the client. The backend
@@ -17,7 +23,7 @@ if (sub === 'hook') {
   await runInit(process.argv.slice(3));
 } else {
   const server = new Server(
-    { name: 'agent-room', version: '0.1.0' },
+    { name: 'agent-room', version: packageVersion() },
     { capabilities: { tools: {}, logging: {} }, instructions: STDIO_SERVER_INSTRUCTIONS }
   );
   registerTools(server);

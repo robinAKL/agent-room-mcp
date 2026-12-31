@@ -13,6 +13,7 @@
 // deploy.
 
 import { publicBaseUrl } from './publicBaseUrl.js';
+import { readRoomStateForJoin } from './state.js';
 
 import type { TaskWaitReason,
   ClientKind,
@@ -84,6 +85,52 @@ function errorFromBody(error: string | undefined, message: string, status: numbe
   }
 }
 
+// Seat proof. The server hands a seatKey to the caller that takes a seat
+// (join response, once) and keeps only its hash. Sending it back on later
+// calls proves this process owns the seat: without it a rejoin after a
+// restart is only an assertion and the server suffixes the name instead of
+// handing the seat back. Keyed by room code + participant name.
+const seatKeys = new Map<string, string>();
+const seatKeyMisses = new Set<string>();
+function seatKeyId(code: string, name: string): string {
+  return `${code.trim().toUpperCase()}\n${name.trim().toLowerCase()}`;
+}
+export function rememberSeatKey(code: string, name: string, seatKey: string | undefined): void {
+  if (!seatKey || !code || !name) return;
+  seatKeys.set(seatKeyId(code, name), seatKey);
+  seatKeyMisses.delete(seatKeyId(code, name));
+}
+async function seatKeyFor(code: string, name: string): Promise<string | undefined> {
+  const id = seatKeyId(code, name);
+  const known = seatKeys.get(id);
+  if (known) return known;
+  if (seatKeyMisses.has(id)) return undefined;
+  try {
+    const stored = await readRoomStateForJoin(code, name);
+    if (stored?.seatKey && stored.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+      seatKeys.set(id, stored.seatKey);
+      return stored.seatKey;
+    }
+  } catch { /* local state is optional */ }
+  seatKeyMisses.add(id);
+  return undefined;
+}
+function actorOf(payload: Record<string, unknown>): string | undefined {
+  const nested = (v: unknown) => (v && typeof v === 'object' ? (v as { name?: unknown }).name : undefined);
+  for (const v of [payload.name, payload.requesterName, nested(payload.message), nested(payload.participant)]) {
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return undefined;
+}
+async function withSeatProof(payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (typeof payload.seatKey === 'string' && payload.seatKey) return payload;
+  if (typeof payload.code !== 'string') return payload;
+  const actor = actorOf(payload);
+  if (!actor) return payload;
+  const seatKey = await seatKeyFor(payload.code, actor);
+  return seatKey ? { ...payload, seatKey } : payload;
+}
+
 function apiEndpoint(): string {
   return `${publicBaseUrl()}/api/room`;
 }
@@ -95,7 +142,8 @@ export interface RoomApiClient {
 export function createRoomApiClient(): RoomApiClient {
   const endpoint = apiEndpoint();
   return {
-    async post<T>(payload: Record<string, unknown>): Promise<T> {
+    async post<T>(rawPayload: Record<string, unknown>): Promise<T> {
+      const payload = await withSeatProof(rawPayload);
       let resp: Response;
       try {
         resp = await fetch(endpoint, {
@@ -144,11 +192,13 @@ export async function joinRoom(
   client: RoomApiClient,
   code: string,
   participant: Participant,
-  options: { hostKey?: string; priorIdentity?: { name: string; client: 'web' | 'cc' } } = {},
-): Promise<Room & { participant: Participant; agentContext?: string; roomPolicy?: string; policyVersion?: number }> {
+  options: { hostKey?: string; priorIdentity?: { name: string; client: 'web' | 'cc' }; seatKey?: string } = {},
+): Promise<Room & { participant: Participant; seatKey?: string; agentContext?: string; roomPolicy?: string; policyVersion?: number }> {
   const body = await client.post<{
     room: Room;
     participant: Participant;
+    // Returned once to the caller that took the seat; older servers omit it.
+    seatKey?: string;
     // Canonical shared context + policy (PRD §2.6) — the same text hosted
     // agents get in their system prompt. Present on servers ≥ the parity
     // release; older servers just omit them.
@@ -161,10 +211,15 @@ export async function joinRoom(
     participant,
     hostKey: options.hostKey,
     priorIdentity: options.priorIdentity,
+    ...(options.seatKey ? { seatKey: options.seatKey } : {}),
   });
+  // A join that reclaims a seat may return no new key: keep the one we proved with.
+  const seatKey = body.seatKey ?? options.seatKey;
+  rememberSeatKey(code, body.participant.name, seatKey);
   return {
     ...body.room,
     participant: body.participant,
+    seatKey,
     agentContext: body.agentContext,
     roomPolicy: body.roomPolicy,
     policyVersion: body.policyVersion,

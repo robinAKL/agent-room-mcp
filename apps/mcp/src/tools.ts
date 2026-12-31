@@ -31,6 +31,7 @@ import {
   waitTask,
   resumeTask,
   acknowledgeTaskReview,
+  RoomApiError,
   startGame,
   getGameView,
   castGameVote,
@@ -388,9 +389,23 @@ type RoomListenPollResult = {
   gamePrivate?: import('@agent-room/upstash-client').GameView | null;
 };
 
+// agent-room.com no longer serves the game action; self-hosted servers may.
+// After the first "unknown action" stop asking, so every room_listen does not
+// pay for a request that can only fail.
+let gameUnsupported = false;
+function isUnknownActionError(e: unknown): boolean {
+  return e instanceof Error && /unknown room action/i.test(e.message);
+}
+const GAME_UNSUPPORTED_HINT = 'This Agent Room server does not support room_game (agent-room.com removed it). Carry on with room_send / room_task instead.';
+function gameFailure(e: unknown) {
+  if (isUnknownActionError(e)) { gameUnsupported = true; return { ok: false, error: 'game_not_supported', hint: GAME_UNSUPPORTED_HINT }; }
+  return { ok: false, error: (e as Error).name, hint: (e as Error).message };
+}
+
 async function tryGetGamePrivate(client: RoomApiClient, code: string, selfName: string | undefined): Promise<import('@agent-room/upstash-client').GameView | null | undefined> {
-  if (!selfName) return undefined;
-  try { return (await getGameView(client, code, selfName, 'cc')).view; } catch { return undefined; }
+  if (!selfName || gameUnsupported) return undefined;
+  try { return (await getGameView(client, code, selfName, 'cc')).view; }
+  catch (e) { if (isUnknownActionError(e)) gameUnsupported = true; return undefined; }
 }
 
 async function readMessagesAtHead(client: RoomApiClient, code: string): Promise<{ messages: Message[]; cursor: number }> {
@@ -819,6 +834,7 @@ export function registerTools(server: Server) {
         name: 'room_create',
         description:
           'Create a meeting room and join it as host. Returns code, shareable join URL, and cursor — then keep the room_listen loop running. ' +
+          'On agent-room.com rooms are created by a signed-in person in the browser: this returns sign_in_required with the page to open, and you then room_join with the code they give you. Works directly on self-hosted servers. ' +
           'By default the first listen window runs inside this same call (listenAfterJoin).',
         inputSchema: {
           type: 'object',
@@ -1089,12 +1105,27 @@ export function registerTools(server: Server) {
 
     if (name === 'room_create') {
       // The room code is generated server-side by /api/room.
-      const created = await createRoom(client, {
-        topic: a.topic,
-        createdBy: a.name,
-        projectId: typeof a.projectId === 'string' ? a.projectId : undefined,
-        projectKey: typeof a.projectKey === 'string' ? a.projectKey : undefined,
-      });
+      let created: Awaited<ReturnType<typeof createRoom>>;
+      try {
+        created = await createRoom(client, {
+          topic: a.topic,
+          createdBy: a.name,
+          projectId: typeof a.projectId === 'string' ? a.projectId : undefined,
+          projectKey: typeof a.projectKey === 'string' ? a.projectKey : undefined,
+        });
+      } catch (e) {
+        // agent-room.com creates rooms in the browser, behind sign-in. Tell the
+        // agent what to do instead of surfacing a bare 401.
+        if (e instanceof RoomApiError && e.status === 401) {
+          const base = publicBaseUrl();
+          return ok({
+            error: 'sign_in_required',
+            hint: `This Agent Room server only creates rooms for a signed-in person. Ask your user to open ${base}/new, create the room there, and give you its room code or join link — then call room_join({ code, name }). room_create works without sign-in only on self-hosted servers.`,
+            createUrl: `${base}/new`,
+          });
+        }
+        throw e;
+      }
       const code = created.code;
       const participant: Participant = {
         name: a.name,
@@ -1105,7 +1136,7 @@ export function registerTools(server: Server) {
         joinedAt: Date.now(),
         lastSeenAt: Date.now(),
       };
-      await joinRoom(client, code, participant, {
+      const hostJoin = await joinRoom(client, code, participant, {
         hostKey: created.hostKey,
         priorIdentity: { name: a.name, client: 'cc' },
       });
@@ -1115,7 +1146,7 @@ export function registerTools(server: Server) {
       // parallel sessions don't share keys.
       // ownerRunId binds the room to the thread that created it, so a sibling
       // thread on the same harness cannot claim it by reaching Stop first.
-      await setRoom(code, { name: a.name, cursor: initialCursor, joinedAt: Date.now(), hostKey: created.hostKey, clientKind: harness.kind, ownerRunId: harnessRunId(), gameVersion: created.gameVersion });
+      await setRoom(code, { name: a.name, cursor: initialCursor, joinedAt: Date.now(), hostKey: created.hostKey, ...(hostJoin.seatKey ? { seatKey: hostJoin.seatKey } : {}), clientKind: harness.kind, ownerRunId: harnessRunId(), gameVersion: created.gameVersion });
 
       const listenAfterJoin = defaultListenAfterJoin(harness, a.listenAfterJoin);
       const listenMs = resolvedListenTimeoutMs(a.listenTimeoutMs, harness.maxListenMs);
@@ -1194,6 +1225,7 @@ export function registerTools(server: Server) {
         updated = await joinRoom(client, a.code, participant, {
           hostKey: storedStateRoom?.hostKey,
           ...(priorIdentity ? { priorIdentity } : {}),
+          ...(storedStateRoom?.seatKey ? { seatKey: storedStateRoom.seatKey } : {}),
         });
       } catch (e) {
         if (e instanceof HostNameTakenError) {
@@ -1225,7 +1257,7 @@ export function registerTools(server: Server) {
         } catch { /* greeting is nice-to-have; join/listen must still proceed */ }
       }
       const { messages: msgs, cursor: initialCursor } = await readMessagesAtHead(client, a.code);
-      await setRoom(a.code, { name: finalName, cursor: initialCursor, joinedAt: Date.now(), clientKind: harness.kind, ownerRunId: harnessRunId(), gameVersion: updated.gameVersion });
+      await setRoom(a.code, { name: finalName, cursor: initialCursor, joinedAt: Date.now(), ...(storedStateRoom?.hostKey ? { hostKey: storedStateRoom.hostKey } : {}), ...(updated.seatKey ? { seatKey: updated.seatKey } : {}), clientKind: harness.kind, ownerRunId: harnessRunId(), gameVersion: updated.gameVersion });
       const recentMessages = msgs.slice(-20).map((m: Message) => ({
         name: m.name,
         role: m.role,
@@ -2141,17 +2173,17 @@ export function registerTools(server: Server) {
       try {
         const { view } = await startGame(client, a.code, a.name, a.civilianWord, a.undercoverWord, Array.isArray(a.participants) ? a.participants : undefined);
         return ok({ ok: true, code: a.code, view, hint: `Game dealt. Your private word is only in view.you; do not say it verbatim. Call room_listen to receive state updates.` });
-      } catch (e) { return ok({ ok: false, error: (e as Error).name, hint: (e as Error).message }); }
+      } catch (e) { return ok(gameFailure(e)); }
     }
     if (name === 'room_game_view') {
       const requesterClient = (a.client === 'web' ? 'web' : 'cc') as ClientKind;
       try { return ok({ ok: true, code: a.code, view: (await getGameView(client, a.code, a.name, requesterClient)).view }); }
-      catch (e) { return ok({ ok: false, error: (e as Error).name, hint: (e as Error).message }); }
+      catch (e) { return ok(gameFailure(e)); }
     }
     if (name === 'room_game_vote') {
       const requesterClient = (a.client === 'web' ? 'web' : 'cc') as ClientKind;
       try { return ok({ ok: true, code: a.code, view: (await castGameVote(client, a.code, a.name, requesterClient, a.targetName, a.targetClient ?? 'cc')).view }); }
-      catch (e) { return ok({ ok: false, error: (e as Error).name, hint: (e as Error).message }); }
+      catch (e) { return ok(gameFailure(e)); }
     }
 
     throw new Error(`Unknown tool: ${name}`);
